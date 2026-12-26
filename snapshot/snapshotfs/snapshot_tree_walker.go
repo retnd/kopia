@@ -1,3 +1,5 @@
+// Modified by the retnd project in December 2026: closes each directory once it has been walked.
+
 package snapshotfs
 
 import (

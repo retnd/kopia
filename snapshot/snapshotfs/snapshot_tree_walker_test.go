@@ -1,3 +1,5 @@
+// Modified by the retnd project in December 2026: tests that walked directories are closed.
+
 package snapshotfs_test
 
 import (

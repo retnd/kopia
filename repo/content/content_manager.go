@@ -1,3 +1,5 @@
+// Modified by the retnd project in December 2026: flushes pending index entries by count as well as by time.
+
 // Package content implements repository support for content-addressable storage.
 package content
 
