@@ -141,10 +141,13 @@ func (w *TreeWalker) processDirEntry(ctx context.Context, dir fs.Directory, entr
 
 			if ag.CanShareWork(w.wp) {
 				ag.RunAsync(w.wp, func(_ *workshare.Pool[any], _ any) {
+					defer ent2.Close()
+
 					w.processEntry(ctx, ent2, childPath)
 				}, nil)
 			} else {
 				w.processEntry(ctx, ent2, childPath)
+				ent2.Close()
 			}
 		}
 
