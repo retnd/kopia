@@ -56,6 +56,7 @@ var PackBlobIDPrefixes = []blob.ID{
 const (
 	parallelFetches          = 5                // number of parallel reads goroutines
 	flushPackIndexTimeout    = 10 * time.Minute // time after which all pending indexes are flushed
+	flushPackIndexEntries    = 250_000
 	defaultMinPreambleLength = 32
 	defaultMaxPreambleLength = 32
 	defaultPaddingUnit       = 4096
@@ -96,6 +97,8 @@ type WriteManager struct {
 	disableIndexFlushCount int
 	// +checklocks:mu
 	flushPackIndexesAfter time.Time // time when those indexes should be flushed
+
+	flushPackIndexEntries int
 
 	onUpload func(int64)
 
@@ -215,16 +218,19 @@ func (bm *WriteManager) contentWriteTime(previousUnixTimeSeconds int64) int64 {
 	return previousUnixTimeSeconds + 1
 }
 
-func (bm *WriteManager) maybeFlushBasedOnTimeUnlocked(ctx context.Context) error {
+func (bm *WriteManager) maybeFlushUnlocked(ctx context.Context, mp format.MutableParameters) error {
 	bm.lock()
-	shouldFlush := bm.timeNow().After(bm.flushPackIndexesAfter)
-	bm.unlock(ctx)
+	defer bm.unlock(ctx)
 
-	if !shouldFlush {
-		return nil
+	for bm.timeNow().After(bm.flushPackIndexesAfter) || (len(bm.packIndexBuilder) >= bm.flushPackIndexEntries && bm.disableIndexFlushCount == 0) {
+		if !bm.flushing {
+			return bm.flushLocked(ctx, mp)
+		}
+
+		bm.cond.Wait()
 	}
 
-	return bm.Flush(ctx)
+	return nil
 }
 
 func (bm *WriteManager) maybeRetryWritingFailedPacksUnlocked(ctx context.Context) error {
@@ -255,8 +261,8 @@ func (bm *WriteManager) maybeRetryWritingFailedPacksUnlocked(ctx context.Context
 }
 
 func (bm *WriteManager) addToPackUnlocked(ctx context.Context, contentID ID, data gather.Bytes, isDeleted bool, comp compression.HeaderID, previousWriteTime int64, mp format.MutableParameters) error {
-	// see if the current index is old enough to cause automatic flush.
-	if err := bm.maybeFlushBasedOnTimeUnlocked(ctx); err != nil {
+	// see if the current index is old or large enough to cause automatic flush.
+	if err := bm.maybeFlushUnlocked(ctx, mp); err != nil {
 		return errors.Wrap(err, "unable to flush old pending writes")
 	}
 
@@ -605,9 +611,6 @@ func (bm *WriteManager) setFlushingLocked(v bool) {
 // Any pending writes completed before Flush() has started are guaranteed to be committed to the
 // repository before Flush() returns.
 func (bm *WriteManager) Flush(ctx context.Context) error {
-	ctx = contentlog.WithParams(ctx,
-		logparam.String("span:flush", contentlog.RandomSpanID()))
-
 	mp, mperr := bm.format.GetMutableParameters(ctx)
 	if mperr != nil {
 		return errors.Wrap(mperr, "mutable parameters")
@@ -615,6 +618,14 @@ func (bm *WriteManager) Flush(ctx context.Context) error {
 
 	bm.lock()
 	defer bm.unlock(ctx)
+
+	return bm.flushLocked(ctx, mp)
+}
+
+// +checklocks:bm.mu
+func (bm *WriteManager) flushLocked(ctx context.Context, mp format.MutableParameters) error {
+	ctx = contentlog.WithParams(ctx,
+		logparam.String("span:flush", contentlog.RandomSpanID()))
 
 	// when finished flushing, notify goroutines that were waiting for it.
 	defer bm.cond.Broadcast()
@@ -1006,6 +1017,7 @@ func NewWriteManager(_ context.Context, sm *SharedManager, options SessionOption
 		SharedManager: sm,
 
 		flushPackIndexesAfter: sm.timeNow().Add(flushPackIndexTimeout),
+		flushPackIndexEntries: flushPackIndexEntries,
 		pendingPacks:          map[blob.ID]*pendingPackInfo{},
 		packIndexBuilder:      make(index.Builder),
 		sessionUser:           options.SessionUser,
